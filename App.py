@@ -51,8 +51,19 @@ CANON_COLS = ["Tipe_PM", "NOP", "Status", "Schedule Date", "Submitted Date",
 # Dua blok kolom yang ditulis ulang saat kunci/buka kunci: Lock_Status dan Locked_At..Config_JSON
 LOCK_SPANS = [("Lock_Status", "Lock_Status"), ("Locked_At", "Config_JSON")]
 
-CORE_ALIASES = {"status": "Status", "nop": "NOP",
-                "schedule date": "Schedule Date", "submitted date": "Submitted Date"}
+# Nama kolom ekspor SiPM (huruf kecil) -> nama kolom inti. Format lama dan format baru sama-sama dibaca.
+CORE_ALIASES = {
+    "status": "Status", "status : code": "Status",
+    "nop": "NOP", "nop : name": "NOP",
+    "schedule date": "Schedule Date",
+    "submitted date": "Submitted Date", "field submit time": "Submitted Date",
+}
+COL_TO = "TO : Name"
+COL_MAINT_TYPE = "Maintenance Type : Name"
+COL_ASSIGNEE, COL_ASSIGNEE_USER = "Assignee : Name", "Assignee : Username"
+# Padanan TO -> NOP untuk ekspor PMS baru yang tidak memuat kolom NOP. Padanan yang ditemukan di file
+# yang diunggah bersamaan (mis. PMG) didahulukan; TO yang tidak dikenal tampil dengan nama TO-nya sendiri.
+TO_NOP = {"TO KETAPANG": "NOP PANGKALAN BUN", "TO KOTAWARINGIN RAYA": "NOP PANGKALAN BUN"}
 REQUIRED_COLS = ["Status", "NOP", "Schedule Date"]
 RESERVED_COLS = {"Status", "NOP", "Schedule Date", "Submitted Date", "Sumber File", "Tipe_PM"}
 NO_NOP = "(Tanpa NOP)"
@@ -173,7 +184,14 @@ def _clean(v):
     return str(v)
 
 
-def assign_tipe_pm(filename) -> str:
+def assign_tipe_pm(filename, df=None) -> str:
+    """Tipe PM dari isi kolom Maintenance Type (format baru); bila tidak ada, dari nama file."""
+    if df is not None and COL_MAINT_TYPE in df.columns:
+        kinds = {_s(v).upper() for v in df[COL_MAINT_TYPE]} - {""}
+        if kinds == {"MAINTENANCE SITE"}:
+            return "PMS"
+        if kinds == {"MAINTENANCE GENSET"}:
+            return "PMG"
     f = str(filename).upper()
     if "SITE" in f or "PMS" in f:
         return "PMS"
@@ -183,11 +201,11 @@ def assign_tipe_pm(filename) -> str:
 
 
 def default_config(statuses) -> dict:
-    """Pengaturan awal kurva (sama dengan aplikasi versi sebelumnya)."""
-    done = [s for s in ["SUBMITTED", "CLOSED", "DONE", "APPROVED", "WAITING AMNESTY"] if s in statuses]
-    if not done and statuses:
-        done = [statuses[0]]
-    take = [s for s in statuses if "TAKEOUT" in s or "WAITING APPROVAL" in s]
+    """Pengaturan awal kurva. Kode status baru memakai garis bawah (mis. REQUEST_TAKEOUT), yang lama spasi."""
+    norm = {s: s.replace("_", " ") for s in statuses}
+    done = [s for d in ["SUBMITTED", "CLOSED", "DONE", "APPROVED", "WAITING AMNESTY"]
+            for s in statuses if norm[s] == d]
+    take = [s for s in statuses if "TAKEOUT" in norm[s] or "WAITING APPROVAL" in norm[s]]
     return {"completed": done, "takeout": take}
 
 
@@ -215,6 +233,43 @@ def finalize(df: pd.DataFrame) -> pd.DataFrame:
     return d
 
 
+def parse_dates(series: pd.Series) -> pd.Series:
+    """Teks/tanggal campuran -> datetime. Isi tanpa angka (mis. nama orang) tidak pernah dianggap tanggal."""
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return series
+    s = series.where(series.map(lambda v: any(ch.isdigit() for ch in _s(v))))
+    out = pd.to_datetime(s, errors="coerce")
+    miss = out.isna() & s.notna()
+    if miss.any():      # format berbeda dari baris pertama (mis. tanggal saja vs tanggal + jam)
+        out = out.fillna(pd.to_datetime(s.where(miss), errors="coerce", format="mixed"))
+    return out
+
+
+def repair_shifted_submit(raw: pd.DataFrame) -> int:
+    """Sebagian baris ekspor PMS baru bergeser satu kolom: Assignee berisi username dan Field Submit Time
+    berisi nama petugas. Kembalikan nama ke kolomnya; tanggal submit aslinya memang tidak ada di file."""
+    shifted = raw["Submitted Date"].map(lambda v: _s(v) != "" and not any(ch.isdigit() for ch in _s(v)))
+    if shifted.any() and COL_ASSIGNEE in raw.columns:
+        if COL_ASSIGNEE_USER not in raw.columns:
+            raw[COL_ASSIGNEE_USER] = None
+        raw[COL_ASSIGNEE_USER] = raw[COL_ASSIGNEE_USER].astype(object).where(~shifted, raw[COL_ASSIGNEE])
+        raw[COL_ASSIGNEE] = raw[COL_ASSIGNEE].astype(object).where(~shifted, raw["Submitted Date"])
+    raw["Submitted Date"] = raw["Submitted Date"].where(~shifted)
+    return int(shifted.sum())
+
+
+def fill_nop(df: pd.DataFrame) -> pd.DataFrame:
+    """Isi NOP yang kosong berdasarkan TO: padanan dari data lain, lalu TO_NOP, lalu nama TO itu sendiri."""
+    if COL_TO not in df.columns:
+        return df
+    d = df.copy()
+    to, empty = d[COL_TO].map(_s), d["NOP"].map(_s).isin(["", NO_NOP])
+    known = d.loc[~empty & (to != ""), "NOP"].groupby(to).unique()
+    learned = {t: v[0] for t, v in known.items() if len(v) == 1}
+    d["NOP"] = d["NOP"].where(~empty, to.map(lambda t: learned.get(t) or TO_NOP.get(t) or t))
+    return d
+
+
 @st.cache_data(show_spinner=False, max_entries=32)
 def parse_excel(data: bytes, filename: str):
     """Baca satu file Excel -> (DataFrame | None, daftar peringatan, pesan error | None)."""
@@ -224,17 +279,32 @@ def parse_excel(data: bytes, filename: str):
         return None, [], f"File tidak dapat dibaca ({type(e).__name__}: {e})"
     raw.columns = [str(c).strip() for c in raw.columns]
     raw = raw.loc[:, ~raw.columns.duplicated()]
-    raw = raw.rename(columns={c: CORE_ALIASES[c.lower()] for c in raw.columns if c.lower() in CORE_ALIASES})
+    names = {}
+    for c in raw.columns:
+        core = CORE_ALIASES.get(c.lower())
+        if core and core not in names.values() and (c == core or core not in raw.columns):
+            names[c] = core
+    raw = raw.rename(columns=names)
+    raw = raw.replace(r"^\s*-?\s*$", np.nan, regex=True)       # SiPM menulis "-" untuk sel kosong
+    warns = []
+    if "NOP" not in raw.columns and COL_TO in raw.columns:
+        raw["NOP"] = None
+        warns.append("Kolom NOP tidak ada di file ini, NOP diisi berdasarkan kolom TO.")
     missing = [c for c in REQUIRED_COLS if c not in raw.columns]
     if missing:
         return None, [], "Kolom wajib tidak ditemukan: " + ", ".join(missing)
-    warns = []
     if "Submitted Date" not in raw.columns:
         raw["Submitted Date"] = pd.NaT
         warns.append("Kolom 'Submitted Date' tidak ada, realisasi tidak punya tanggal.")
     raw = raw.dropna(how="all").reset_index(drop=True)
     if raw.empty:
         return None, [], "File tidak berisi baris data."
+    n = repair_shifted_submit(raw)
+    if n:
+        warns.append(f"{fmt_int(n)} baris memuat nama petugas di kolom tanggal submit (kolom bergeser dari SiPM). "
+                     "Tanggal submit baris tersebut tidak tersedia di file.")
+    for c in ("Schedule Date", "Submitted Date"):
+        raw[c] = parse_dates(raw[c])
     return finalize(raw), warns, None
 
 
@@ -246,7 +316,7 @@ def build_upload(entries) -> pd.DataFrame:
         f["Sumber File"] = name
         f["Tipe_PM"] = tipe
         frames.append(f)
-    out = pd.concat(frames, ignore_index=True)
+    out = fill_nop(pd.concat(frames, ignore_index=True))
     first = ["Tipe_PM", "NOP", "Status", "Schedule Date", "Submitted Date"]
     rest = [c for c in out.columns if c not in first + ["Sumber File"]]
     return finalize(out[first + rest + ["Sumber File"]])
@@ -1128,7 +1198,7 @@ def render_sidebar(store, store_err, hist, summary):
         if ctx.mode == MODE_UPLOAD:
             files = st.file_uploader(
                 "File PM (Excel)", type=["xlsx", "xls"], accept_multiple_files=True, key="uploader",
-                help="Unggah file PM Site dan PM Genset. Tipe dikenali dari nama file (SITE/PMS atau GENSET/PMG).")
+                help="Unggah file PM Site dan PM Genset. Tipe dikenali dari isi file, atau dari nama file (SITE/PMS atau GENSET/PMG).")
             parsed = []
             for f in files or []:
                 df, warns, err = parse_excel(f.getvalue(), f.name)
@@ -1138,11 +1208,11 @@ def render_sidebar(store, store_err, hist, summary):
                     parsed.append((f, df, warns))
 
             if parsed:
-                unknown = any(assign_tipe_pm(f.name) == "Lainnya" for f, _, _ in parsed)
-                with st.expander("Validasi file", expanded=unknown):
+                unknown = any(assign_tipe_pm(f.name, df) == "Lainnya" for f, df, _ in parsed)
+                with st.expander("Validasi file", expanded=unknown or any(w for _, _, w in parsed)):
                     entries = []
                     for i, (f, df, warns) in enumerate(parsed):
-                        det = assign_tipe_pm(f.name)
+                        det = assign_tipe_pm(f.name, df)
                         tipe = st.selectbox(f"{f.name} ({fmt_int(len(df))} baris)", TIPE_OPTIONS,
                                             index=TIPE_OPTIONS.index(det), format_func=TIPE_LABEL.get,
                                             key=f"tipe_{i}_{f.name}_{f.size}")
@@ -1163,7 +1233,9 @@ def render_sidebar(store, store_err, hist, summary):
 
                 ctx.df_raw = df_up
                 if store is not None:
-                    statuses = sorted({s.upper() for s in df_up["Status"] if s})
+                    # Sertakan status yang sudah tersimpan agar PMS dan PMG boleh diunggah terpisah
+                    stored = hist.loc[hist["Period"] == ctx.period, "Status"]
+                    statuses = sorted({s.upper() for s in [*df_up["Status"], *stored] if s})
                     frame = to_store_frame(df_up)
                     sig = (ctx.period, canon_hash(frame))
                     if st.session_state.get("sync_sig") != sig:      # simpan hanya bila isinya benar-benar baru
