@@ -63,7 +63,7 @@ COL_MAINT_TYPE = "Maintenance Type : Name"
 COL_ASSIGNEE, COL_ASSIGNEE_USER = "Assignee : Name", "Assignee : Username"
 # Padanan TO -> NOP untuk ekspor PMS baru yang tidak memuat kolom NOP. Padanan yang ditemukan di file
 # yang diunggah bersamaan (mis. PMG) didahulukan; TO yang tidak dikenal tampil dengan nama TO-nya sendiri.
-TO_NOP = {"TO KETAPANG": "NOP PANGKALAN BUN"}
+TO_NOP = {"TO KETAPANG": "NOP PANGKALAN BUN", "TO KOTAWARINGIN RAYA": "NOP PANGKALAN BUN"}
 REQUIRED_COLS = ["Status", "NOP", "Schedule Date"]
 RESERVED_COLS = {"Status", "NOP", "Schedule Date", "Submitted Date", "Sumber File", "Tipe_PM"}
 NO_NOP = "(Tanpa NOP)"
